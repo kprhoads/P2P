@@ -46,6 +46,12 @@ public class Peer {
     private final Random random = new Random();
     private ScheduledExecutorService scheduleService;
 
+    // Piece state
+    private final Object pieceLock = new Object();
+    private final Set<Integer> requested = new HashSet<>();
+    private int piecesOwned = 0;
+    private boolean completionLogged = false;
+
     public Peer(int myId) throws IOException {
         this.myId = myId;
         this.peerDir = Paths.get("peer_" + myId);
@@ -230,6 +236,14 @@ public class Peer {
         }
     }
 
+    private static boolean getBit(byte[] bits, int i) {
+        return (bits[i / 8] & (0x80 >>> (i % 8))) != 0;
+    }
+
+    private static void setBit(byte[] bits, int i) {
+        bits[i / 8] |= (byte) (0x80 >>> (i % 8));
+    }
+
     private void initBitfield() {
         bitfield = new byte[(numPieces + 7) / 8];
         if (hasFile == 1) {
@@ -244,6 +258,48 @@ public class Peer {
         if (hasFile == 1) {
             c.send(Message.bitfield(bitfield));
         }
+    }
+
+    private void checkPieceIndex(int idx) throws IOException {
+        if (idx < 0 || idx >= numPieces) {
+            throw new IOException("Piece index out of range: " + idx);
+        }
+    }
+
+    private void pieceReceived(int idx, int fromID) {
+        int owned;
+        boolean justCompleted = false;
+        synchronized (pieceLock) {
+            if (getBit(bitfield, idx)) {
+                // someone else got to them first
+                return;
+            }
+            setBit(bitfield, idx);
+            piecesOwned++;
+            requested.remove(idx);
+            owned = piecesOwned;
+            if (owned == numPieces && !completionLogged) {
+                completionLogged = true;
+                justCompleted = true;
+            }
+        }
+
+        logger.pieceDownloaded(fromID, idx, owned);
+
+        // tell every neighbor and recheck interest
+        List<Connection> all = new ArrayList<>(connections);
+        for (Connection c : all) {
+            c.send(Message.have(idx));
+        }
+        for (Connection c : all) {
+            c.updateInterest(false);
+        }
+
+        if (justCompleted) {
+            logger.downloadComplete();
+            // TODO check if every peer complete then shut down
+        }
+
     }
 
     // may need to move this into thread-safe bitfield class for reads
@@ -397,6 +453,8 @@ public class Peer {
         // only used for selecting preferred neighbors right now
         private final AtomicLong bytesDownloaded = new AtomicLong(); //atomic var for thread safety
 
+        // piece asked neighbor for (-1 means none)
+        private int pendingPiece = -1;
 
         public Connection(Socket connection, int peerID) throws IOException {
             this.connection = connection;
@@ -449,7 +507,12 @@ public class Peer {
                 System.out.println("Peer " + peerID + " disconnected");
             } catch (IOException e) {
                 System.err.println("Error reading from peer " + peerID + ": " + e.getMessage());
-            } finally {
+            } catch (RuntimeException e) {
+                System.err.println("Bug while handling peer " + peerID + ":");
+                e.printStackTrace();
+            }
+            finally {
+                //releasePending();
                 connections.remove(this);
                 synchronized (chokeLock) {
                     preferredNeighbors.remove(this);
@@ -487,9 +550,12 @@ public class Peer {
     }
 
     private synchronized boolean hasInterestingPieces(byte[] theirs) {
-        for (int i = 0; i < bitfield.length && i < theirs.length; i++) {
-            if ((theirs[i] & ~bitfield[i]) != 0) return true;
+        synchronized (pieceLock) {
+            for (int i = 0; i < bitfield.length && i < theirs.length; i++) {
+                if ((theirs[i] & ~bitfield[i]) != 0) return true;
+            }
         }
+
         return false;
     }
 
