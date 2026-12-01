@@ -449,6 +449,7 @@ public class Peer {
         private DataOutputStream out;    //stream write to the socket
         private int peerID;        //The ID of the connected peer
         private byte[] peerBitfield = new byte[bitfield.length]; // all zeros until they tell us
+        private final Object interestLock = new Object();
         private volatile boolean isInterested = false;
         private volatile boolean peerInterested = false;
 
@@ -475,17 +476,31 @@ public class Peer {
             try {
                 while (true) {
                     Message m = Message.readFrom(in);
+                    int len = m.getPayload().length;
                     switch (m.getType()) {
                         case Message.bitfield: {
-                            peerBitfield = m.getPayload();
+                            byte[] bits = m.getPayload();
+                            if (bits.length != bitfield.length) {
+                                throw new IOException("Bad bitfield length " + bits.length + " from peer " + peerID);
+                            }
+                            synchronized (interestLock) {
+                                peerBitfield = bits;
+                            }
                             updateInterest(true);
                             break;
                         }
                         case Message.have: {
+                            if (len != 4) {
+                                throw new IOException("Bad have payload from peer " + peerID);
+                            }
                             int idx = m.getPieceIndex();
-                            peerBitfield[idx / 8] |= (byte) (1 << (7 - (idx % 8)));
+                            checkPieceIndex(idx);
+                            synchronized (interestLock) {
+                                setBit(peerBitfield, idx);
+                            }
                             logger.receivedHave(peerID, idx);
                             updateInterest(false);
+                            sendRequestIfPossible();
                             break;
                         }
                         case Message.interested:
@@ -499,13 +514,27 @@ public class Peer {
                         case Message.choke:
                             unchokedByThem = false;
                             logger.unchokedBy(peerID);
+                            releasePending();
                             break;
                         case Message.unchoke:
                             unchokedByThem = true;
                             logger.unchokedBy(peerID);
+                            sendRequestIfPossible();
+                            break;
+                        case Message.request:
+                            if (len != 4) {
+                                throw new IOException("Bad request payload from peer " + peerID);
+                            }
+                            handleRequest(m);
+                            break;
+                        case Message.piece:
+                            if (len != 4) {
+                                throw new IOException("Bad piece payload from peer " + peerID);
+                            }
+                            handlePiece(m);
                             break;
                         default:
-                            System.out.println("Unhandled " + m + " from peer " + peerID); // TODO: request/piece next
+                            throw new IOException("Unknown message type " + m.getType() + " from peer " + peerID);
                     }
                 }
             } catch (EOFException e) {
