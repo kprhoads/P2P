@@ -230,6 +230,14 @@ public class Peer {
         }
     }
 
+    private static boolean getBit(byte[] bits, int i) {
+        return (bits[i / 8] & (0x80 >>> (i % 8))) != 0;
+    }
+
+    private static void setBit(byte[] bits, int i) {
+        bits[i / 8] |= (byte) (0x80 >>> (i % 8));
+    }
+
     private void initBitfield() {
         bitfield = new byte[(numPieces + 7) / 8];
         if (hasFile == 1) {
