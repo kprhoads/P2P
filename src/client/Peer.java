@@ -7,6 +7,8 @@ import java.nio.channels.*;
 import java.nio.file.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicLong;
 
 
 public class Peer {
@@ -34,7 +36,14 @@ public class Peer {
     // List containing all Connection objects for this peer
     private final PeerLogger logger;
     private List<Connection> connections;
-    
+
+    // Choke/unchoke state handling
+    private final Object chokeLock = new Object();
+    private final Set<Connection> preferredNeighbors = new HashSet<>();
+    private Connection optimisticNeighbor = null;
+    private final Random random = new Random();
+    private ScheduledExecutorService scheduleService;
+
     public Peer(int myId) throws IOException {
         this.myId = myId;
         this.peerDir = Paths.get("peer_" + myId);
@@ -235,6 +244,104 @@ public class Peer {
         }
     }
 
+    // may need to move this into thread-safe bitfield class for reads
+    private boolean hasCompleteFile() {
+        for (int i = 0; i < numPieces; i++) {
+            if ((bitfield[i / 8] & (1 << (7 - (i % 8)))) != 0)
+                return false;
+        }
+        return true;
+    }
+
+    private void setUnchoked(Connection c, boolean unchoke) {
+        if (unchoke && !c.unchokedByMe) {
+            c.unchokedByMe = true;
+            //c.send(Message.unchoke());
+        } else if (!unchoke && c.unchokedByMe) {
+            c.unchokedByMe = false;
+            //c.send(Message.choke());
+        }
+    }
+
+    /*
+     * unchoke chosen interested neighbors + optimistic neighbor
+     * choke everyone else
+     * ideally ran every (UnchokingInterval) seconds
+     */
+    private void selectPreferredNeighbors() {
+        synchronized (chokeLock) {
+            // snapshot for sorting
+            List<Connection> all = new ArrayList<>(connections);
+
+            // bytes each neighbor sent during last interval, reset after read
+            Map<Connection, Long> rate = new HashMap<>();
+            for (Connection c : all) {
+                rate.put(c, c.bytesDownloaded.getAndSet(0));
+            }
+            // only consider neighbors that are interested
+            List<Connection> candidates = new ArrayList<>();
+            for (Connection c : all) {
+                if (c.peerInterested) candidates.add(c);
+            }
+
+            // shuffling candidates, skipped by peer with complete file
+            Collections.shuffle(candidates, random);
+            if (!hasCompleteFile()) {
+                // highest rate first
+                candidates.sort((a,b) -> Long.compare(rate.get(b), rate.get(a)));
+            }
+
+            List<Connection> chosen = candidates.subList(0, Math.min(numPreferredNeighbors, candidates.size()));
+            preferredNeighbors.clear();
+            preferredNeighbors.addAll(chosen);
+
+            // unchoke preferred neighbors (plus optimistic) and choke everyone else
+            for (Connection c : all) {
+                setUnchoked(c, preferredNeighbors.contains(c) || c == optimisticNeighbor);
+            }
+
+            List<Integer> ids = new ArrayList<>();
+            for (Connection c : chosen) {
+                ids.add(c.peerID);
+            }
+            logger.preferredNeighborsChanged(ids);
+
+        }
+    }
+
+    /*
+     * pick randomly neighbors choked and interested, unchoke
+     * choke previous optimistic neighbor (unless preferred neighbor)
+     * ideally ran every (OptimisticUnchokingInterval) seconds
+     */
+    private void selectOptimisticNeighbor() {
+        synchronized (chokeLock) {
+            List<Connection> candidates = new ArrayList<>();
+            for (Connection c : new ArrayList<>(connections)) {
+                if (c.peerInterested && !c.unchokedByMe) {
+                    candidates.add(c);
+                }
+            }
+            if (candidates.isEmpty()) {
+                return;
+            }
+
+            Connection prev = optimisticNeighbor;
+            optimisticNeighbor = candidates.get(random.nextInt(candidates.size()));
+            setUnchoked(optimisticNeighbor, true);
+            logger.optimisticNeighborChanged(optimisticNeighbor.peerID);
+
+            if (prev != null && !preferredNeighbors.contains(prev)) {
+                setUnchoked(prev, false);
+            }
+        }
+    }
+
+    private void startChokeTimers() {
+        // TODO have scheduler start choke timers for selecting preferred neighbors and optimistic neighbors
+        // plan to use SchedulerExecutorService scheduleService for this
+    }
+
     /*
      * A connection thread class.  Connections are spawned from the listening
      * loop and are responsible for dealing with a single P2P connection.
@@ -247,8 +354,15 @@ public class Peer {
         private DataOutputStream out;    //stream write to the socket
         private int peerID;        //The ID of the connected peer
         private byte[] peerBitfield = new byte[bitfield.length]; // all zeros until they tell us
-        private boolean isInterested = false;
+        private volatile boolean isInterested = false;
         private volatile boolean peerInterested = false;
+
+        // states for per-neighbor
+        private volatile boolean unchokedByMe = false;
+        private volatile boolean unchokedByThem = false;
+        // only used for selecting preferred neighbors right now
+        private final AtomicLong bytesDownloaded = new AtomicLong(); //atomic var for thread safety
+
 
         public Connection(Socket connection, int peerID) throws IOException {
             this.connection = connection;
@@ -285,8 +399,16 @@ public class Peer {
                             peerInterested = false;
                             logger.receivedNotInterested(peerID);
                             break;
+                        case Message.choke:
+                            unchokedByThem = true;
+                            logger.unchokedBy(peerID);
+                            break;
+                        case Message.unchoke:
+                            unchokedByThem = false;
+                            logger.unchokedBy(peerID);
+                            break;
                         default:
-                            System.out.println("Unhandled " + m + " from peer " + peerID); // TODO: choke/unchoke/request/piece next
+                            System.out.println("Unhandled " + m + " from peer " + peerID); // TODO: request/piece next
                     }
                 }
             } catch (EOFException e) {
