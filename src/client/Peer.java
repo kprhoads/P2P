@@ -7,7 +7,9 @@ import java.nio.channels.*;
 import java.nio.file.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 
@@ -337,9 +339,41 @@ public class Peer {
         }
     }
 
+    // if a scheduled job throws an exception, scheduler cancels all future runs of that job
+    // helper function to print exception and let next run continue
+    private void safeRun(Runnable r) {
+        try {
+            r.run();
+        } catch (Throwable t) {
+            // just print whatever
+            t.printStackTrace();
+        }
+    }
+
     private void startChokeTimers() {
-        // TODO have scheduler start choke timers for selecting preferred neighbors and optimistic neighbors
-        // plan to use SchedulerExecutorService scheduleService for this
+
+        // need two worker threads, one for preferred neighbors and one for optimistic neighbors
+        scheduleService = Executors.newScheduledThreadPool(2, r-> {
+           Thread t = new Thread(r);
+           // daemon threads don't keep program running if it tries to exit
+           t.setDaemon(true);
+           return t;
+        });
+
+        scheduleService.scheduleAtFixedRate(
+                () -> safeRun(this::selectPreferredNeighbors),
+                unchokingInterval,
+                unchokingInterval,
+                TimeUnit.SECONDS
+        );
+
+        scheduleService.scheduleAtFixedRate(
+                () -> safeRun(this::selectOptimisticNeighbor),
+                optimisticUnchokingInterval,
+                optimisticUnchokingInterval,
+                TimeUnit.SECONDS
+        );
+
     }
 
     /*
@@ -461,5 +495,6 @@ public class Peer {
         for (PeerEntry e : p.peersToConnect) {
             p.connectTo(e.host, e.port, e.id);
         }
+        p.startChokeTimers();
     }
 }
