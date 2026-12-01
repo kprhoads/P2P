@@ -8,6 +8,7 @@ import java.nio.file.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
+
 public class Peer {
     private static final byte[] HANDSHAKE_HEADER = "P2PFILESHARINGPROJ".getBytes(StandardCharsets.US_ASCII);
 
@@ -16,6 +17,8 @@ public class Peer {
     private int port;
     private int hasFile;
     private final Path peerDir;
+    private byte[] bitfield;
+    
 
     // Common.cfg data
     private int numPreferredNeighbors;
@@ -29,14 +32,15 @@ public class Peer {
     // List of all peers that this peer will attempt to connect with (In project example, 1003 will connect with 1002 and 1001)
     private ArrayList<PeerEntry> peersToConnect;
     // List containing all Connection objects for this peer
-    private ArrayList<Connection> connections;
-
-    public Peer(int myId) {
+    private final PeerLogger logger;
+    private List<Connection> connections;
+    
+    public Peer(int myId) throws IOException {
         this.myId = myId;
-        // Peer directories are located in root project directory
         this.peerDir = Paths.get("peer_" + myId);
         this.peersToConnect = new ArrayList<>();
-        this.connections = new ArrayList<>(Collections.synchronizedList(new ArrayList<>()));
+        this.connections = Collections.synchronizedList(new ArrayList<>());
+        this.logger = new PeerLogger(myId);
     }
 
     private static class PeerEntry {
@@ -187,8 +191,10 @@ public class Peer {
     private void connectPeer(Socket s) throws IOException {
         // Send handshake to accept remote peer connection
         int peerId = doHandshake(s);
+        logger.connectionReceived(peerId);
         Connection c = new Connection(s, peerId);
         connections.add(c);
+        sendBitfield(c);
         c.start();
         System.out.println("Connected peer " + peerId + " on socket " + s.getRemoteSocketAddress());
     }
@@ -201,13 +207,31 @@ public class Peer {
             if (remoteId != expectedId) {
                 throw new IOException("Expected peer " + expectedId + " but got " + remoteId);
             }
+            logger.connectionMade(remoteId);
             Connection c = new Connection(s, remoteId);
             connections.add(c);
+            sendBitfield(c);
             c.start();
             System.out.println("Connected to peer " + remoteId + " on socket " + s.getRemoteSocketAddress());
         } catch (IOException e) {
             System.err.println("Could not connect to " + host + " on port " + port + ": " + e.getMessage());
             try { if (s != null) s.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    private void initBitfield() {
+        bitfield = new byte[(numPieces + 7) / 8];
+        if (hasFile == 1) {
+            for (int i = 0; i < numPieces; i++) {
+                bitfield[i / 8] |= (byte) (1 << (7 - (i % 8)));
+            }
+        }
+    }
+
+    private void sendBitfield(Connection c) {
+        // lets a peer with no pieces skip the bitfield message
+        if (hasFile == 1) {
+            c.send(Message.bitfield(bitfield));
         }
     }
 
@@ -238,17 +262,14 @@ public class Peer {
         public void run() {
             try {
                 while (true) {
-                    //receive the message sent from the peer
-                    message = (String) in.readUTF();
-                    //show the message to the user
-                    System.out.println("Receive message: " + message + " from peer " + peerID);
-                    //Capitalize all letters in the message
-                    MESSAGE = message.toUpperCase();
-                    //send MESSAGE back to the peer
-                    sendMessage(MESSAGE);
+                    Message m = Message.readFrom(in);   // blocks until a full message arrives
+                    System.out.println("Received " + m + " from peer " + peerID);
+                    // TODO: handle by message type
                 }
-            } catch (IOException classnot) {
-                System.err.println("Data received in unknown format");
+            } catch (EOFException e) {
+                System.out.println("Peer " + peerID + " disconnected");
+            } catch (IOException e) {
+                System.err.println("Error reading from peer " + peerID + ": " + e.getMessage());
             } finally {
                 //Close connections
                 try {
@@ -261,24 +282,21 @@ public class Peer {
             }
         }
 
-        public void sendMessage(String msg) {
-            // Will need to be modified for file transfer, this is basic P2P connection testing
-            try{
-                out.writeUTF(msg);
-                out.flush();
-                System.out.println("Send message: " + msg + " to Peer " + peerID);
-            }
-            catch(IOException ioException){
-                ioException.printStackTrace();
+        public void send(Message m) {
+            try {
+                m.writeTo(out);
+            } catch (IOException e) {
+                System.err.println("Send to peer " + peerID + " failed: " + e.getMessage());
             }
         }
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws IOException {
         int id = Integer.parseInt(args[0]);
         Peer p = new Peer(id);
         p.readPeerInfo();
         p.readCommonConfig();
+        p.initBitfield();
         p.startListening();
         for (PeerEntry e : p.peersToConnect) {
             p.connectTo(e.host, e.port, e.id);
