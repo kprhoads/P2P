@@ -51,6 +51,7 @@ public class Peer {
     private final Set<Integer> requested = new HashSet<>();
     private int piecesOwned = 0;
     private boolean completionLogged = false;
+    private FileManager fm;
 
     public Peer(int myId) throws IOException {
         this.myId = myId;
@@ -234,6 +235,10 @@ public class Peer {
             System.err.println("Could not connect to " + host + " on port " + port + ": " + e.getMessage());
             try { if (s != null) s.close(); } catch (IOException ignored) {}
         }
+    }
+
+    private void initFileManager() throws IOException {
+        fm = new FileManager(peerDir, fileName, fileSize, pieceSize, hasFile == 1);
     }
 
     private static boolean getBit(byte[] bits, int i) {
@@ -512,7 +517,7 @@ public class Peer {
                 e.printStackTrace();
             }
             finally {
-                //releasePending();
+                releasePending();
                 connections.remove(this);
                 synchronized (chokeLock) {
                     preferredNeighbors.remove(this);
@@ -547,6 +552,92 @@ public class Peer {
                 send(want ? Message.interested() : Message.notInterested());
             }
         }
+
+        // pick random unclaimed piece they have and I don't
+        private int choosePieceToRequest() {
+            byte[] theirs = peerBitfield;
+            synchronized (pieceLock) {
+                List<Integer> options = new ArrayList<>();
+                for (int i = 0; i < numPieces; i++) {
+                    if (getBit(theirs, i) && !getBit(bitfield, i) && !requested.contains(i)) {
+                        options.add(i);
+                    }
+                }
+                if (options.isEmpty()) {
+                    // return -1 if no piece available
+                    return -1;
+                }
+                int pick = options.get(random.nextInt(options.size()));
+                requested.add(pick);
+                return pick;
+            }
+        }
+
+        // one request outstanding at a time, next request only after piece fully arrived
+        private void sendRequestIfPossible() {
+            // unchoked by neighbor?
+            if (!unchokedByThem || pendingPiece != -1) {
+                return;
+            }
+            int idx = choosePieceToRequest();
+            if (idx == -1) {
+                return;
+            }
+            pendingPiece = idx;
+            send(Message.request(idx));
+        }
+
+        // disregard my request and mark piece as request-able
+        private void releasePending() {
+            if (pendingPiece != -1) {
+                synchronized (pieceLock) {
+                    requested.remove(pendingPiece);
+                }
+                pendingPiece = -1;
+            }
+        }
+
+        private void handleRequest(Message m) throws IOException {
+            int idx = m.getPieceIndex();
+            checkPieceIndex(idx);
+            if (!unchokedByMe) {
+                // request was already in flight when choked
+                return;
+            }
+            boolean doIHave;
+            synchronized (pieceLock) {
+                doIHave = getBit(bitfield, idx);
+            }
+            if (!doIHave) {
+                return;
+            }
+            send(Message.piece(idx, fm.readPiece(idx)));
+        }
+
+        private void handlePiece(Message m) throws IOException  {
+            int idx = m.getPieceIndex();
+            checkPieceIndex(idx);
+            byte[] data = m.getPieceData();
+            if (data.length != fm.pieceLength(idx)) {
+                throw new IOException("Piece " + idx + " from peer " + peerID + " has incorrect length " + data.length);
+            }
+            // adds to preferred neighbor ranking
+            bytesDownloaded.addAndGet(data.length);
+            if (pendingPiece == idx) {
+                pendingPiece = -1;
+            }
+
+            boolean dupeCheck;
+            synchronized (pieceLock) {
+                dupeCheck = getBit(bitfield, idx);
+            }
+            if (!dupeCheck) {
+                fm.writePiece(idx, data);
+                pieceReceived(idx, peerID);
+            }
+            sendRequestIfPossible();
+        }
+
     }
 
     private synchronized boolean hasInterestingPieces(byte[] theirs) {
@@ -565,6 +656,7 @@ public class Peer {
         p.readPeerInfo();
         p.readCommonConfig();
         p.initBitfield();
+        p.initFileManager();
         p.startListening();
         for (PeerEntry e : p.peersToConnect) {
             p.connectTo(e.host, e.port, e.id);
