@@ -241,13 +241,14 @@ public class Peer {
      * Adapted from project Sample Server.java file, will need to change
      * for file transfer instead of message exchange.
      */
-    private static class Connection extends Thread {
-        private String message;    //message received from the peer
-        private String MESSAGE;    //uppercase message send to the peer
+    private class Connection extends Thread {
         private Socket connection;
         private DataInputStream in;    //stream read from the socket
         private DataOutputStream out;    //stream write to the socket
         private int peerID;        //The ID of the connected peer
+        private byte[] peerBitfield = new byte[bitfield.length]; // all zeros until they tell us
+        private boolean isInterested = false;
+        private volatile boolean peerInterested = false;
 
         public Connection(Socket connection, int peerID) throws IOException {
             this.connection = connection;
@@ -262,9 +263,31 @@ public class Peer {
         public void run() {
             try {
                 while (true) {
-                    Message m = Message.readFrom(in);   // blocks until a full message arrives
-                    System.out.println("Received " + m + " from peer " + peerID);
-                    // TODO: handle by message type
+                    Message m = Message.readFrom(in);
+                    switch (m.getType()) {
+                        case Message.bitfield: {
+                            peerBitfield = m.getPayload();
+                            updateInterest(true);
+                            break;
+                        }
+                        case Message.have: {
+                            int idx = m.getPieceIndex();
+                            peerBitfield[idx / 8] |= (byte) (1 << (7 - (idx % 8)));
+                            logger.receivedHave(peerID, idx);
+                            updateInterest(false);
+                            break;
+                        }
+                        case Message.interested:
+                            peerInterested = true;
+                            logger.receivedInterested(peerID);
+                            break;
+                        case Message.not_interested:
+                            peerInterested = false;
+                            logger.receivedNotInterested(peerID);
+                            break;
+                        default:
+                            System.out.println("Unhandled " + m + " from peer " + peerID); // TODO: choke/unchoke/request/piece next
+                    }
                 }
             } catch (EOFException e) {
                 System.out.println("Peer " + peerID + " disconnected");
@@ -289,6 +312,21 @@ public class Peer {
                 System.err.println("Send to peer " + peerID + " failed: " + e.getMessage());
             }
         }
+
+        private void updateInterest(boolean force) {
+            boolean want = hasInterestingPieces(peerBitfield);
+            if (force || want != isInterested) {
+                isInterested = want;
+                send(want ? Message.interested() : Message.notInterested());
+            }
+        }
+    }
+
+    private synchronized boolean hasInterestingPieces(byte[] theirs) {
+        for (int i = 0; i < bitfield.length && i < theirs.length; i++) {
+            if ((theirs[i] & ~bitfield[i]) != 0) return true;
+        }
+        return false;
     }
 
     public static void main(String[] args) throws IOException {
