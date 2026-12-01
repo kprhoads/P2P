@@ -249,7 +249,7 @@ public class Peer {
     // may need to move this into thread-safe bitfield class for reads
     private boolean hasCompleteFile() {
         for (int i = 0; i < numPieces; i++) {
-            if ((bitfield[i / 8] & (1 << (7 - (i % 8)))) != 0)
+            if ((bitfield[i / 8] & (1 << (7 - (i % 8)))) == 0)
                 return false;
         }
         return true;
@@ -258,10 +258,10 @@ public class Peer {
     private void setUnchoked(Connection c, boolean unchoke) {
         if (unchoke && !c.unchokedByMe) {
             c.unchokedByMe = true;
-            //c.send(Message.unchoke());
+            c.send(Message.unchoke());
         } else if (!unchoke && c.unchokedByMe) {
             c.unchokedByMe = false;
-            //c.send(Message.choke());
+            c.send(Message.choke());
         }
     }
 
@@ -434,11 +434,11 @@ public class Peer {
                             logger.receivedNotInterested(peerID);
                             break;
                         case Message.choke:
-                            unchokedByThem = true;
+                            unchokedByThem = false;
                             logger.unchokedBy(peerID);
                             break;
                         case Message.unchoke:
-                            unchokedByThem = false;
+                            unchokedByThem = true;
                             logger.unchokedBy(peerID);
                             break;
                         default:
@@ -450,6 +450,14 @@ public class Peer {
             } catch (IOException e) {
                 System.err.println("Error reading from peer " + peerID + ": " + e.getMessage());
             } finally {
+                connections.remove(this);
+                synchronized (chokeLock) {
+                    preferredNeighbors.remove(this);
+                    if (optimisticNeighbor == this) {
+                        optimisticNeighbor = null;
+                    }
+                }
+
                 //Close connections
                 try {
                     in.close();
