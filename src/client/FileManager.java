@@ -13,7 +13,7 @@ public class FileManager implements Closeable {
         this.fileSize = fileSize;
         this.pieceSize = pieceSize;
         Files.createDirectories(peerDir);
-        Path path = peerDir.resolve(filename);
+        Path path = peerDir.resolve(fileName);
 
         if (hasFile) {
             // file is already there
@@ -31,16 +31,16 @@ public class FileManager implements Closeable {
 
     // if pieceSize doesn't evenly divide fileSize, last piece will be smaller
     public int pieceLength(int index) {
-        return Math.min(pieceSize, fileSize - index * pieceSize)
+        return (int) Math.min(pieceSize, fileSize - (int) index * pieceSize);
     }
 
     public byte[] readPiece(int index) throws IOException {
         ByteBuffer buf = ByteBuffer.allocate(pieceLength(index));   // allocate only space needed for piece
         int offset = index * pieceSize;
         while (buf.hasRemaining()) {
-            channel.read(buf, offset + buf.position())
+            channel.read(buf, offset + buf.position());
         }
-        return buf.array()
+        return buf.array();
     }
 
     public void writePiece(int index, byte[] data) throws IOException {
