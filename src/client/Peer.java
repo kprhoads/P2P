@@ -53,6 +53,12 @@ public class Peer {
     private boolean completionLogged = false;
     private FileManager fm;
 
+    // Termination state
+    private int totalPeers = 0;
+    private Set<Integer> completePeers = new HashSet<>();   // have the whole file using peerID
+    private boolean shuttingDown;
+    private ServerSocket listenSocket;
+
     public Peer(int myId) throws IOException {
         this.myId = myId;
         this.peerDir = Paths.get("peer_" + myId);
@@ -110,6 +116,7 @@ public class Peer {
             List<String> lines = Files.readAllLines(Paths.get("PeerInfo.cfg"));
 
             for (String line : lines) {
+                totalPeers++;
                 line = line.trim();
                 // skip empty lines
                 if (line.isEmpty()) {
@@ -189,6 +196,7 @@ public class Peer {
         // We need a thread to constantly listen for new connections
         Thread t = new Thread(() -> {
             try (ServerSocket listener = new ServerSocket(port)) {
+                listenSocket = listener;
                 System.out.println("Listening on port " + port);
                 while (true) {
                     Socket s = listener.accept();
@@ -312,6 +320,36 @@ public class Peer {
                 return false;
         }
         return true;
+    }
+
+    private void checkComplete(Connection c) {
+        if (c.peerPieces == numPieces) {
+            completePeers.add(c.peerID);
+            checkShutdown();
+        }
+    }
+
+    private void checkShutdown() {
+        if (shuttingDown || !hasFile || completePeers.size() < totalPeers - 1) return;
+        shuttingDown = true;
+        new Thread(this::shutdown).start();
+    }
+
+    private void shutdown() {
+        if (scheduleService != null) scheduleService.shutdownNow();
+        if (listenSocket != null) listenSocket.close();
+
+        List<Connection> all;
+        synchronized (lock) { all = new ArrayList<>(connections); }
+        for (Connection c : all) c.closeGracefully();
+
+        // give every neighbor up to 3 seconds in total to read our last messages
+        long end = System.currentTimeMillis() + 3000;
+        for (Connection c : all) {
+            try { c.join(Math.max(1, end - System.currentTimeMillis())); } catch (InterruptedException ignored) {}
+        }
+        try { fm.close(); } catch (IOException ignored) {}
+        System.exit(0);
     }
 
     private void setUnchoked(Connection c, boolean unchoke) {
@@ -450,6 +488,7 @@ public class Peer {
         private final Object interestLock = new Object();
         private volatile boolean isInterested = false;
         private volatile boolean peerInterested = false;
+        private int peerPieces = 0;
 
         // states for per-neighbor
         private volatile boolean unchokedByMe = false;
@@ -483,7 +522,10 @@ public class Peer {
                             }
                             synchronized (interestLock) {
                                 peerBitfield = bits;
+                                peerPieces = 0;
+                                for (byte b : peerBitfield) peerPieces += Integer.bitCount(b & 0xFF);
                             }
+                            checkComplete(this);
                             updateInterest(true);
                             break;
                         }
@@ -495,6 +537,7 @@ public class Peer {
                             checkPieceIndex(idx);
                             synchronized (interestLock) {
                                 setBit(peerBitfield, idx);
+                                peerPieces++;
                             }
                             logger.receivedHave(peerID, idx);
                             updateInterest(false);
@@ -660,6 +703,7 @@ public class Peer {
             }
             if (!dupeCheck) {
                 fm.writePiece(idx, data);
+                peerPieces++;
                 pieceReceived(idx, peerID);
             }
             sendRequestIfPossible();
