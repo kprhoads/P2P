@@ -710,7 +710,7 @@ public class Peer {
         }
 
         private boolean isBitfieldFull() {
-            full_bitfield = new byte[];
+            full_bitfield = new byte[(numPieces + 7) / 8];
             Arrays.fill(full_bitfield, (byte) 1);
             return Arrays.equals(bitfield, full_bitfield);
         }
