@@ -369,12 +369,12 @@ public class Peer {
             }
         }
 
+        // give every neighbor up to 3 seconds in total to read our last messages
+        long end = System.currentTimeMillis() + 3000;
+
         List<Connection> all;
         synchronized (connections) { all = new ArrayList<>(connections); }
         for (Connection c : all) c.closeGracefully();
-
-        // give every neighbor up to 3 seconds in total to read our last messages
-        long end = System.currentTimeMillis() + 3000;
         for (Connection c : all) {
             try { c.join(Math.max(1, end - System.currentTimeMillis())); } catch (InterruptedException ignored) {}
         }
