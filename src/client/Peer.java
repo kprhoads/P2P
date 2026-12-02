@@ -252,9 +252,7 @@ public class Peer {
     private void initBitfield() {
         bitfield = new byte[(numPieces + 7) / 8];
         if (hasFile == 1) {
-            for (int i = 0; i < numPieces; i++) {
-                bitfield[i / 8] |= (byte) (1 << (7 - (i % 8)));
-            }
+            Arrays.fill(bitfield, (byte) 1);
         }
     }
 
@@ -286,6 +284,7 @@ public class Peer {
             if (owned == numPieces && !completionLogged) {
                 completionLogged = true;
                 justCompleted = true;
+                hasFile = true;
             }
         }
 
@@ -302,7 +301,6 @@ public class Peer {
 
         if (justCompleted) {
             logger.downloadComplete();
-            // TODO check if every peer complete then shut down
         }
 
     }
@@ -665,6 +663,12 @@ public class Peer {
                 pieceReceived(idx, peerID);
             }
             sendRequestIfPossible();
+        }
+
+        private boolean isBitfieldFull() {
+            full_bitfield = new byte[];
+            Arrays.fill(full_bitfield, (byte) 1);
+            return Arrays.equals(bitfield, full_bitfield);
         }
 
     }
