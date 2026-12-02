@@ -116,7 +116,12 @@ public class Peer {
             List<String> lines = Files.readAllLines(Paths.get("PeerInfo.cfg"));
 
             for (String line : lines) {
-                totalPeers++;
+                if (!line.trim().isEmpty()) {
+                    totalPeers++;
+                }
+            }
+
+            for (String line : lines) {
                 line = line.trim();
                 // skip empty lines
                 if (line.isEmpty()) {
@@ -260,7 +265,9 @@ public class Peer {
     private void initBitfield() {
         bitfield = new byte[(numPieces + 7) / 8];
         if (hasFile == 1) {
-            Arrays.fill(bitfield, (byte) 1);
+            for (int i = 0; i < numPieces; i++) {
+                setBit(bitfield, i);
+            }
         }
     }
 
@@ -309,6 +316,7 @@ public class Peer {
 
         if (justCompleted) {
             logger.downloadComplete();
+            checkShutdown();
         }
 
     }
@@ -328,7 +336,9 @@ public class Peer {
             complete = hasAllPieces(c.peerBitfield);
         }
         if (complete) {
-            completePeers.add(c.peerID);
+            synchronized (completePeers) {
+                completePeers.add(c.peerID);
+            }
             checkShutdown();
         }
     }
@@ -341,9 +351,11 @@ public class Peer {
     }
 
 
-    private void checkShutdown() {
-        if (shuttingDown || hasFile != 1 || completePeers.size() < totalPeers - 1) return;
-        shuttingDown = true;
+    private synchronized void checkShutdown() {
+        synchronized (completePeers) {
+            if (shuttingDown || hasFile != 1 || completePeers.size() < totalPeers - 1) return;
+            shuttingDown = true;
+        }
         new Thread(this::shutdown).start();
     }
 
@@ -590,7 +602,7 @@ public class Peer {
                             handleRequest(m);
                             break;
                         case Message.piece:
-                            if (len != 4) {
+                            if (len < 4) {
                                 throw new IOException("Bad piece payload from peer " + peerID);
                             }
                             handlePiece(m);
