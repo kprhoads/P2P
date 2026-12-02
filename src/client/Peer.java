@@ -587,7 +587,7 @@ public class Peer {
                             break;
                         case Message.choke:
                             unchokedByThem = false;
-                            logger.unchokedBy(peerID);
+                            logger.chokedBy(peerID);
                             releasePending();
                             break;
                         case Message.unchoke:
