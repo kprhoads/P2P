@@ -55,8 +55,8 @@ public class Peer {
 
     // Termination state
     private int totalPeers = 0;
-    private Set<Integer> completePeers = new HashSet<>();   // have the whole file using peerID
-    private boolean shuttingDown;
+    private final Set<Integer> completePeers = new HashSet<>();   // have the whole file using peerID
+    private volatile boolean shuttingDown;
     private ServerSocket listenSocket;
 
     public Peer(int myId) throws IOException {
@@ -292,7 +292,7 @@ public class Peer {
             if (owned == numPieces && !completionLogged) {
                 completionLogged = true;
                 justCompleted = true;
-                hasFile = true;
+                hasFile = 1;
             }
         }
 
@@ -323,24 +323,42 @@ public class Peer {
     }
 
     private void checkComplete(Connection c) {
-        if (c.peerPieces == numPieces) {
+        boolean complete;
+        synchronized (c.interestLock) {
+            complete = hasAllPieces(c.peerBitfield);
+        }
+        if (complete) {
             completePeers.add(c.peerID);
             checkShutdown();
         }
     }
 
+    private boolean hasAllPieces(byte[] bits) {
+        for (int i = 0; i < numPieces; i++) {
+            if (!getBit(bits, i)) return false;
+        }
+        return true;
+    }
+
+
     private void checkShutdown() {
-        if (shuttingDown || !hasFile || completePeers.size() < totalPeers - 1) return;
+        if (shuttingDown || hasFile != 1 || completePeers.size() < totalPeers - 1) return;
         shuttingDown = true;
         new Thread(this::shutdown).start();
     }
 
     private void shutdown() {
         if (scheduleService != null) scheduleService.shutdownNow();
-        if (listenSocket != null) listenSocket.close();
+        if (listenSocket != null) {
+            try {
+                listenSocket.close();
+            } catch (IOException e) {
+                System.err.println("Could not close listener: " + e.getMessage());
+            }
+        }
 
         List<Connection> all;
-        synchronized (lock) { all = new ArrayList<>(connections); }
+        synchronized (connections) { all = new ArrayList<>(connections); }
         for (Connection c : all) c.closeGracefully();
 
         // give every neighbor up to 3 seconds in total to read our last messages
@@ -348,7 +366,11 @@ public class Peer {
         for (Connection c : all) {
             try { c.join(Math.max(1, end - System.currentTimeMillis())); } catch (InterruptedException ignored) {}
         }
-        try { fm.close(); } catch (IOException ignored) {}
+         try {
+            fm.close();
+        } catch (IOException e) {
+            System.err.println("Could not close file: " + e.getMessage());
+        }
         System.exit(0);
     }
 
@@ -488,7 +510,6 @@ public class Peer {
         private final Object interestLock = new Object();
         private volatile boolean isInterested = false;
         private volatile boolean peerInterested = false;
-        private int peerPieces = 0;
 
         // states for per-neighbor
         private volatile boolean unchokedByMe = false;
@@ -522,8 +543,6 @@ public class Peer {
                             }
                             synchronized (interestLock) {
                                 peerBitfield = bits;
-                                peerPieces = 0;
-                                for (byte b : peerBitfield) peerPieces += Integer.bitCount(b & 0xFF);
                             }
                             checkComplete(this);
                             updateInterest(true);
@@ -536,9 +555,11 @@ public class Peer {
                             int idx = m.getPieceIndex();
                             checkPieceIndex(idx);
                             synchronized (interestLock) {
-                                setBit(peerBitfield, idx);
-                                peerPieces++;
+                                if (!getBit(peerBitfield, idx)) {
+                                    setBit(peerBitfield, idx);
+                                }
                             }
+                            checkComplete(this);
                             logger.receivedHave(peerID, idx);
                             updateInterest(false);
                             sendRequestIfPossible();
@@ -607,11 +628,30 @@ public class Peer {
             }
         }
 
+        private final Object sendLock = new Object();
+        private volatile boolean closed;
+
         public void send(Message m) {
-            try {
-                m.writeTo(out);
-            } catch (IOException e) {
-                System.err.println("Send to peer " + peerID + " failed: " + e.getMessage());
+            synchronized (sendLock) {
+                if (closed) return;
+                try {
+                    m.writeTo(out);
+                } catch (IOException e) {
+                    System.err.println("Send to peer " + peerID + " failed: " + e.getMessage());
+                }
+            }
+        }
+
+        public void closeGracefully() {
+            synchronized (sendLock) {
+                if (closed) return;
+                closed = true;
+                try {
+                    out.flush();
+                    connection.close();
+                } catch (IOException e) {
+                    System.err.println("Could not close connection to peer " + peerID + ": " + e.getMessage());
+                }
             }
         }
 
@@ -703,18 +743,10 @@ public class Peer {
             }
             if (!dupeCheck) {
                 fm.writePiece(idx, data);
-                peerPieces++;
                 pieceReceived(idx, peerID);
             }
             sendRequestIfPossible();
         }
-
-        private boolean isBitfieldFull() {
-            full_bitfield = new byte[(numPieces + 7) / 8];
-            Arrays.fill(full_bitfield, (byte) 1);
-            return Arrays.equals(bitfield, full_bitfield);
-        }
-
     }
 
     private synchronized boolean hasInterestingPieces(byte[] theirs) {
