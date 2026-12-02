@@ -2,15 +2,15 @@
 
 COMPILING (FROM PROJECT ROOT)
 
-javac -d out -sourcepath src src\client\Peer.java
+javac -d . src/client/*.java src/messages/*.java peerProcess.java
 
 TESTING
 
 In two consoles:
 
-java -cp out client.Peer 1001
+java peerProcess 1001
 
-java -cp out client.Peer 1002
+java peerProcess 1002
 
 ## Authors:
 Kevin Rhoads
